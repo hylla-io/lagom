@@ -6,6 +6,32 @@ All notable changes to lagom. Format loosely follows
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-17
+
+The startup probe's deadline can be set by the embedding program, and four
+advisories in dependencies are closed.
+
+### Added
+
+- **A deadline for each startup probe.** `spawn_and_validate_with_deadline`
+  takes a `ProbeDeadline`: a positive budget for one probe response
+  (`initialize`, then `tools/list`). `spawn_and_validate` keeps its
+  ten-second default. An upstream that starts slowly on a busy machine no
+  longer has to be cut off at ten seconds.
+  - A zero budget is refused.
+  - The timeout error names the budget that ran out.
+
+### Changed
+
+- **Dependency updates.** serde 1.0.230, serde_json 1.0.157, tokio 1.53.3,
+  pin-project-lite 0.2.19. They close RUSTSEC-2026-0386 (tokio) and
+  RUSTSEC-2026-0649, -0650 and -0659 (serde_json), and replace three yanked
+  releases.
+
+### Upgrade impact
+
+- None for callers. The new function and type are additions.
+
 ## [0.2.1] — 2026-09-27
 
 A bug-fix release: upstream notifications at startup now reach the harness, and
