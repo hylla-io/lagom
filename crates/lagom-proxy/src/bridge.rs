@@ -165,20 +165,23 @@ const REJECT_ERROR_CODE: i64 = -32001;
 /// during the `initialize` handshake (MCP spec, `2025-11-25` lifecycle).
 const PROBE_PROTOCOL_VERSION: &str = "2025-11-25";
 
-/// Budget for reading **one** drift-probe response ([`read_probe_response`]).
-///
-/// Bounds the whole phase, not each `read_line`: a chatty upstream that emits log
-/// lines forever would keep resetting a per-line bound and hang startup anyway.
-/// Without any bound the loop was unbounded, so a silent upstream hung
-/// `spawn_and_validate` with no diagnostic at all.
-///
-/// 10s, chosen against the outer bound rather than picked round: the two probe
-/// phases (`initialize`, `tools/list`) give a 20s worst case, under the
-/// `startup_timeout_sec=25` that lagom's own e2e harness scripts hand the proxy
-/// (`e2e/bin/run-codex.sh:44`), so lagom fails with its own message instead of
-/// the harness timing lagom out with none. Not configurable: no timeout field is
-/// plumbed through [`ResolvedPolicy`] today.
-const PROBE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Positive budget for one response. `initialize` and `tools/list` each receive
+/// the full budget; unrelated lines do not reset it. Defaults to ten seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeDeadline(Duration);
+
+impl ProbeDeadline {
+    /// Returns `None` for a zero budget.
+    pub fn new(budget: Duration) -> Option<Self> {
+        (!budget.is_zero()).then_some(Self(budget))
+    }
+}
+
+impl Default for ProbeDeadline {
+    fn default() -> Self {
+        Self(Duration::from_secs(10))
+    }
+}
 
 /// How long the upstream child may take to exit on its own at session end before
 /// lagom escalates to `SIGKILL` ([`reap`]).
@@ -1133,6 +1136,14 @@ pub async fn serve_audited(
 /// threaded into the pump, so any upstream bytes the probe buffered past the
 /// `tools/list` response newline are preserved (no read-ahead loss).
 pub async fn spawn_and_validate(resolved: ResolvedPolicy) -> Result<Server, ProxyError> {
+    spawn_and_validate_with_deadline(resolved, ProbeDeadline::default()).await
+}
+
+/// Like [`spawn_and_validate`], with an explicit budget for each probe response.
+pub async fn spawn_and_validate_with_deadline(
+    resolved: ResolvedPolicy,
+    deadline: ProbeDeadline,
+) -> Result<Server, ProxyError> {
     let mut child = spawn_child(&resolved)?;
     let mut up_stdin = child.stdin.take().expect("child spawned with piped stdin");
     let up_stdout = child
@@ -1142,7 +1153,7 @@ pub async fn spawn_and_validate(resolved: ResolvedPolicy) -> Result<Server, Prox
     let mut up_reader = BufReader::new(up_stdout);
     let mut held = Held::default();
 
-    let upstream_defs = match probe(&mut up_stdin, &mut up_reader, &mut held).await {
+    let upstream_defs = match probe(&mut up_stdin, &mut up_reader, &mut held, deadline).await {
         Ok(defs) => defs,
         Err(e) => {
             // `kill` = SIGKILL + `wait`, so the child is reaped here rather than
@@ -1295,6 +1306,7 @@ async fn probe<W>(
     upstream: &mut W,
     reader: &mut BufReader<ChildStdout>,
     held: &mut Held,
+    deadline: ProbeDeadline,
 ) -> Result<Vec<ToolDef>, ProxyError>
 where
     W: AsyncWrite + Unpin,
@@ -1313,7 +1325,7 @@ where
     write_value(upstream, &init)
         .await
         .map_err(|source| ProxyError::Upstream { source })?;
-    let _ = read_probe_response(reader, held, INIT_PROBE_ID, "initialize").await?;
+    let _ = read_probe_response(reader, held, INIT_PROBE_ID, "initialize", deadline).await?;
 
     // 2. notifications/initialized → no response expected.
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
@@ -1331,7 +1343,7 @@ where
     write_value(upstream, &list)
         .await
         .map_err(|source| ProxyError::Upstream { source })?;
-    let msg = read_probe_response(reader, held, LIST_PROBE_ID, "tools/list").await?;
+    let msg = read_probe_response(reader, held, LIST_PROBE_ID, "tools/list", deadline).await?;
 
     let line = msg.to_string();
     let tools = msg
@@ -1352,7 +1364,7 @@ where
 /// stripped as [`pump_upstream`]'s `lines()` strips it; overflowing
 /// [`HELD_LINES_MAX`] and EOF before the response are loud errors.
 ///
-/// Bounded by [`PROBE_RESPONSE_TIMEOUT`], which is what makes a *silent* upstream
+/// Bounded by [`ProbeDeadline`], which is what makes a *silent* upstream
 /// distinguishable from a slow one: the loop itself has no exit condition other
 /// than the wanted response or EOF, so an upstream that connects, says nothing and
 /// never closes stdout used to hang `spawn_and_validate` forever with no
@@ -1362,6 +1374,7 @@ async fn read_probe_response(
     held: &mut Held,
     id: &str,
     phase: &str,
+    deadline: ProbeDeadline,
 ) -> Result<Value, ProxyError> {
     let read = async {
         loop {
@@ -1397,15 +1410,15 @@ async fn read_probe_response(
     };
     // `TimedOut` (not `UnexpectedEof`): callers branch on the typed kind, and a
     // silent-but-open upstream is a different fault from one that hung up.
-    tokio::time::timeout(PROBE_RESPONSE_TIMEOUT, read)
+    tokio::time::timeout(deadline.0, read)
         .await
         .unwrap_or_else(|_elapsed| {
             Err(ProxyError::Upstream {
                 source: std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
-                        "upstream did not answer the drift probe `{phase}` within {}s",
-                        PROBE_RESPONSE_TIMEOUT.as_secs()
+                        "upstream did not answer the drift probe `{phase}` within {:?}",
+                        deadline.0
                     ),
                 ),
             })
@@ -2049,6 +2062,31 @@ mod tests {
             msg.contains("`initialize`") && msg.contains("10s"),
             "the error must name the stalled phase and the budget: {msg}"
         );
+    }
+
+    #[test]
+    fn zero_is_not_a_probe_deadline() {
+        assert!(ProbeDeadline::new(Duration::ZERO).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caller_deadline_bounds_a_silent_probe() {
+        let started = tokio::time::Instant::now();
+        let err = spawn_and_validate_with_deadline(
+            ResolvedPolicy {
+                policy: Policy::passthrough(),
+                upstream: silent_upstream(),
+            },
+            ProbeDeadline::new(Duration::from_millis(125)).unwrap(),
+        )
+        .await
+        .expect_err("a silent upstream must time out");
+        let ProxyError::Upstream { source } = err else {
+            panic!("expected upstream error: {err:?}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::TimedOut);
+        assert!(source.to_string().contains("125ms"), "{source}");
+        assert_eq!(started.elapsed(), Duration::from_millis(125));
     }
 
     /// One more notification than [`HELD_LINES_MAX`] as a newline-joined block.
